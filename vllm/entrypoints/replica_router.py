@@ -15,7 +15,8 @@ Requests go to the replica with the fewest in flight. A conversation keeps its
 prefix cache by sticking to the replica its prefix last landed on, as long as
 that replica is not the busiest.
 
-    vllm-replica-router --port 8000 --backend localhost:8001 --backend localhost:8002
+    python -m vllm.entrypoints.replica_router \
+        --port 8000 --backend localhost:8001 --backend localhost:8002
 """
 
 from __future__ import annotations
