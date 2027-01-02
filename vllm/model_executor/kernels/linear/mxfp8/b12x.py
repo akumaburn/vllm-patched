@@ -45,6 +45,8 @@ def _apply_b12x_mxfp8_packed_linear(
 class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
     """ModelOpt MXFP8 linear through the native b12x SM120 dense GEMM path."""
 
+    backend = "b12x"
+
     @classmethod
     def is_supported(
         cls,
@@ -126,7 +128,7 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
                     source,
                     packed_weight,
                     expected_m=max(1, int(tokens)),
-                    stream=current_stream().cuda_stream,
+                    stream=current_stream().native_handle,
                 )
 
         return B12xWarmupUnit(

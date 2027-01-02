@@ -18,6 +18,7 @@ from vllm.model_executor.models.transformers.fusers.base import (
     RewriteFuser,
     fused_head_size,
     local_output_sizes,
+    qkv_parallel_group,
     shard_merged,
 )
 from vllm.model_executor.models.transformers.fx_utils import (
@@ -244,6 +245,7 @@ class PackedQKVFuser(RewriteFuser):
             quant_config=quant_config,
             prefix=qkv_prefix,
             return_bias=False,
+            parallel_group=qkv_parallel_group(module),
             disable_tp=not shard_merged(prefix, [self.qkv_name], self.o_name, tp_plan),
         )
         setattr(module, self.qkv_name, merged)

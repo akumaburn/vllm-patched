@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.utils.deep_gemm as deep_gemm
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
@@ -34,11 +35,11 @@ from vllm.models.mistral.mistral5.nvidia.sm80_fp8 import (
     sm80_fp8_fallback,
 )
 from vllm.triton_utils import tl, triton
-from vllm.utils.deep_gemm import is_deep_gemm_supported, mqa_logits_use_mx_scales
+from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     direct_register_custom_op,
 )
@@ -85,7 +86,7 @@ def _max_prefill_buffer_size(
 
 def _padded_indexer_num_heads(num_heads: int) -> int:
     """Pad indexer Q head count up to DeepGEMM's supported MQA-logits counts."""
-    if not is_deep_gemm_supported():
+    if not (current_platform.is_cuda() and deep_gemm.has_deep_gemm()):
         return num_heads
     return next(
         (h for h in sorted(_DEEP_GEMM_MQA_LOGITS_NUM_HEADS) if h >= num_heads),
@@ -695,7 +696,7 @@ class Mistral5Indexer(nn.Module):
                 self.k_norm.bias,
                 float(self.k_norm.eps),
                 self.k_cache.kv_cache,
-                _encode_layer_name(self.k_cache.prefix),
+                LayerName(self.k_cache.prefix),
                 self.k_amax_floor,
             )
             return self.indexer_op(hidden_states, q_fp8, None, weights)

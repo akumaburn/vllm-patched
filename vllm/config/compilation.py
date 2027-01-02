@@ -34,6 +34,12 @@ else:
 logger = init_logger(__name__)
 
 
+def _inductor_supports_batch_invariant() -> bool:
+    from torch._inductor import config as inductor_config
+
+    return hasattr(inductor_config, "batch_invariant")
+
+
 class CompilationMode(enum.IntEnum):
     """The compilation approach used for torch.compile-based compilation of the
     model."""
@@ -101,14 +107,12 @@ def prefill_cudagraph_capture_grid(
 def varlen_decode_cudagraph_capture_grid(
     max_tokens: int, dense_head: bool = False
 ) -> list[int]:
-    """The token-count grid of adaptive verification's decode graphs: 1, 2, 4
-    (every count up to 32 with `dense_head`), then 4 sizes per doubling from 8
-    to 1024, every 128 up to 4096 and every 256 beyond. Adaptive verification
-    picks its verify budget from the captured sizes, so it needs a finer grid
-    than prefill."""
-    grid = set(range(1, 33)) if dense_head else {1, 2, 4}
-    low = 8
-    grid.add(low)
+    """The token-count grid of adaptive verification's decode graphs: every count
+    up to 4 (32 with `dense_head`), then 4 sizes per doubling up to 1024, every
+    128 up to 4096 and every 256 beyond. Adaptive verification picks its verify
+    budget from the captured sizes, so it needs a finer grid than prefill."""
+    grid = set(range(1, 33 if dense_head else 5))
+    low = 4
     while low < 1024:
         grid.update(range(low + low // 4, 2 * low + 1, low // 4))
         low *= 2
@@ -249,6 +253,7 @@ FI_ALLREDUCE_FUSION_MAX_SIZE_MB: dict[int, dict[int, float]] = {
         2: 64,  # 64MB
         4: 64,  # 64MB
         8: 2,  # 2MB
+        16: 32,  # 32MB (mnnvl multi-node)
     },
 }
 
@@ -503,7 +508,6 @@ class CompilationConfig:
         - [`backend`][vllm.config.CompilationConfig.backend]
         - [`custom_ops`][vllm.config.CompilationConfig.custom_ops]
         - [`splitting_ops`][vllm.config.CompilationConfig.splitting_ops]
-        - [`compile_mm_encoder`][vllm.config.CompilationConfig.compile_mm_encoder]
     - CudaGraph capture:
         - [`cudagraph_mode`][vllm.config.CompilationConfig.cudagraph_mode]
         - [`cudagraph_capture_sizes`]
@@ -630,11 +634,8 @@ class CompilationConfig:
     If None, defaults to attention ops for piecewise cudagraphs.
     If empty list [], no ops are excluded (suitable for full cudagraphs)."""
     compile_mm_encoder: bool = False
-    """Whether or not to compile the multimodal encoder.
-    Currently, this only works for `Qwen2_5_vl` and `mLLaMa4` models on selected
-    platforms. It may also work for models loaded with the Transformers modeling backend
-    if the encoder is compilable. Disabled by default until more models are
-    supported/tested to work."""
+    """Deprecated: has no effect and will be removed in v0.37.0.
+    Use `cudagraph_mm_encoder` instead."""
 
     # Vision encoder CUDA graph
     cudagraph_mm_encoder: bool = False
@@ -902,30 +903,6 @@ class CompilationConfig:
     local_cache_dir: str = field(default=None, init=False)
     """local cache dir for each rank"""
 
-    fast_moe_cold_start: bool | None = None
-    """Optimization for fast MOE cold start.
-
-    This is a bit of a hack that assumes that:
-    1. the only decoder forward pass being run is the current model
-    2. the decoder forward pass runs all of the MOEs in the order in which they
-       are initialized
-
-    When the above two conditions hold, this option greatly decreases cold start
-    time for MOE models.
-
-    The options are:
-    - True: optimization is always on
-    - False: optimization is always off
-    - None: optimization is on usually but off for speculative decoding
-
-    If conditions 1&2 don't hold then this option will lead to silent
-    incorrectness.
-    The only condition in which this doesn't hold is speculative
-    decoding, where there is a draft model that may have MOEs in them.
-
-    NB: We're working on a longer-term solution that doesn't need these assumptions.
-    """
-
     # keep track of enabled and disabled custom ops
     enabled_custom_ops: Counter[str] = field(default_factory=Counter, init=False)
     """custom ops that are enabled"""
@@ -942,10 +919,6 @@ class CompilationConfig:
     """Per-model forward context
     Map from layer name to layer objects that need to be accessed outside
     model code, e.g., Attention, FusedMOE when dp_size>1."""
-
-    static_all_moe_layers: list[str] = field(default_factory=list, init=False)
-    """The names of all the MOE layers in the model
-    """
 
     # Attention ops; used for piecewise cudagraphs
     # Use PyTorch operator format: "namespace::name"
@@ -996,9 +969,10 @@ class CompilationConfig:
             "disabled_custom_ops",
             "static_forward_context",
             "cudagraph_copy_inputs",
+            "compile_mm_encoder",
         }
 
-        if self.mode == CompilationMode.NONE and not self.compile_mm_encoder:
+        if self.mode == CompilationMode.NONE:
             # Custom Inductor passes can read their source from disk in uuid().
             ignored_factors.update(
                 {
@@ -1100,6 +1074,11 @@ class CompilationConfig:
                 "`cudagraph_copy_inputs` is deprecated, has no effect and will be "
                 "removed in v0.37.0."
             )
+        if self.compile_mm_encoder:
+            logger.warning_once(
+                "`compile_mm_encoder` is deprecated, has no effect and will be "
+                "removed in v0.37.0. Use `cudagraph_mm_encoder` instead."
+            )
 
         # TODO(zou3519/luka): There are 2 issues with auto-functionalization V2:
         # 1. A bug in PyTorch, fixed in 2.7:
@@ -1142,6 +1121,11 @@ class CompilationConfig:
             # MRoPE is not an IR op yet; its fusion still matches the custom op.
             self.custom_ops.append("+rotary_embedding")
 
+        if envs.VLLM_BATCH_INVARIANT and _inductor_supports_batch_invariant():
+            # Pin generated reduction kernel configs instead of autotuning
+            # them on the device, which can pick a different config per run.
+            self.inductor_compile_config.setdefault("batch_invariant", True)
+
         if (
             "combo_kernels" not in self.inductor_compile_config
             and "benchmark_combo_kernel" not in self.inductor_compile_config
@@ -1157,7 +1141,10 @@ class CompilationConfig:
             deterministic = self.inductor_compile_config.get(
                 "deterministic", getattr(inductor_config, "deterministic", False)
             )
-            self.inductor_compile_config["benchmark_combo_kernel"] = not deterministic
+            batch_invariant = self.inductor_compile_config.get("batch_invariant", False)
+            self.inductor_compile_config["benchmark_combo_kernel"] = not (
+                deterministic or batch_invariant
+            )
 
         for op in self.custom_ops:
             if op not in {"all", "none"} and (len(op) < 2 or op[0] not in {"+", "-"}):

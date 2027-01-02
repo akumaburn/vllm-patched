@@ -1,18 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import builtins
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
 
+from vllm.platforms import current_platform
+from vllm.utils.multi_stream_utils import run_on_aux_stream
 from vllm.utils.torch_utils import (
     OMP_NUM_THREADS_SET_BY_VLLM,
     LayerName,
+    _cgroup_cpu_limit,
     async_tensor_h2d,
+    aux_stream,
     available_cpu_count,
     common_broadcastable_dtype,
     current_stream,
     get_kv_cache_torch_dtype,
     is_lossless_cast,
+    new_unpooled_stream,
     set_default_torch_dtype,
     set_random_seed,
     set_torch_threads_for_runtime,
@@ -128,15 +138,37 @@ def test_common_broadcastable_dtype(dtypes, expected_result):
     assert common_broadcastable_dtype(dtypes) == expected_result
 
 
-def _test_stream_thread(main_expected_stream: torch.cuda.Stream):
-    import threading
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
+def test_first_current_stream_lookup_preserves_stream():
+    def check():
+        before = torch.accelerator.current_stream()
+        assert current_stream().native_handle == before.native_handle
+        assert torch.accelerator.current_stream() == before
 
-    child_stream = torch.cuda.Stream()
+    # A fresh thread has no prior vLLM stream lookups.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(check).result()
+
+
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
+def test_current_stream_follows_native_stream_changes():
+    main = current_stream()
+    side = torch.Stream()
+    with side:
+        assert current_stream() == side
+        other = torch.Stream()
+        torch.accelerator.set_stream(other)
+        assert current_stream() == other
+    assert current_stream() == main
+
+
+def _test_stream_thread(main_expected_stream: torch.Stream):
+    child_stream = torch.Stream()
     thread_stream_ready = threading.Event()
     thread_can_exit = threading.Event()
 
     def child_thread_func():
-        with torch.cuda.stream(child_stream):
+        with child_stream:
             thread_stream_ready.set()
             thread_can_exit.wait(timeout=10)
 
@@ -166,22 +198,40 @@ def _test_stream_thread(main_expected_stream: torch.cuda.Stream):
             pytest.fail("Child thread failed to exit properly")
 
 
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
 def test_current_stream_multithread():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
+    with torch.Stream() as main:
+        _test_stream_thread(main)
 
-    main_dedicated_stream = current_stream()
 
-    assert main_dedicated_stream.cuda_stream != 0, (
-        "ROCm/CUDA should create a dedicated stream, not use default stream (0x0)"
-    )
+@pytest.mark.skipif(not torch.accelerator.is_available(), reason="needs an accelerator")
+def test_shared_aux_stream_restores_each_callers_stream():
+    """Enter and exit in the same order so a shared context stack fails."""
+    side = aux_stream()
+    assert side is not None
+    first_entered = threading.Event()
+    second_entered = threading.Event()
 
-    main_stream_again = current_stream()
-    assert main_stream_again == main_dedicated_stream, (
-        "Multiple calls to current_stream should return the same dedicated stream"
-    )
+    def run(fn):
+        with torch.Stream(device=side.device) as caller:
+            done = torch.Event()
+            run_on_aux_stream(fn, torch.Event(), done, side)
+            done.wait()
+            assert torch.accelerator.current_stream() == caller
 
-    _test_stream_thread(main_dedicated_stream)
+    def first():
+        first_entered.set()
+        assert second_entered.wait(timeout=10)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        worker = pool.submit(run, first)
+        assert first_entered.wait(timeout=10)
+
+        def second():
+            second_entered.set()
+            worker.result(timeout=10)
+
+        run(second)
 
 
 @pytest.fixture
@@ -230,6 +280,68 @@ def test_runtime_threads_override_vllm_set_omp_num_threads(
     assert torch.get_num_threads() == 1
 
 
+def _patch_cgroup_fs(
+    monkeypatch: pytest.MonkeyPatch, proc_cgroup: Path, cgroup_root: Path
+) -> None:
+    real_open = builtins.open
+
+    def fake_open(file, *args, **kwargs):
+        if isinstance(file, str):
+            norm = file.replace("\\", "/")
+            if norm == "/proc/self/cgroup":
+                return real_open(proc_cgroup, *args, **kwargs)
+            if norm.startswith("/sys/fs/cgroup"):
+                rel = norm.removeprefix("/sys/fs/cgroup").lstrip("/")
+                return real_open(cgroup_root / rel, *args, **kwargs)
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+
+
+def test_cgroup_cpu_limit_v1_combined_mount_and_hierarchy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cgroup v1 co-mounted `cpu,cpuacct` quotas are detected at the mount root
+    and tightened along the hierarchy."""
+    proc_cgroup = tmp_path / "proc_cgroup"
+    proc_cgroup.write_text("5:cpu,cpuacct:/kubepods/pod1/c1\n")
+
+    mount = tmp_path / "cpu,cpuacct"
+    mount.mkdir()
+    (mount / "cpu.cfs_quota_us").write_text("1600000\n")
+    (mount / "cpu.cfs_period_us").write_text("100000\n")
+
+    _patch_cgroup_fs(monkeypatch, proc_cgroup, tmp_path)
+    assert _cgroup_cpu_limit() == 16.0
+
+    pod_dir = mount / "kubepods" / "pod1"
+    pod_dir.mkdir(parents=True)
+    (pod_dir / "cpu.cfs_quota_us").write_text("800000\n")
+    (pod_dir / "cpu.cfs_period_us").write_text("100000\n")
+
+    assert _cgroup_cpu_limit() == 8.0
+
+
+def test_cgroup_cpu_limit_v2_root_and_hierarchy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cgroup v2 quotas at `/sys/fs/cgroup/cpu.max` are detected even when
+    `/proc/self/cgroup` lists a nested host path, and tightened down-tree."""
+    proc_cgroup = tmp_path / "proc_cgroup"
+    proc_cgroup.write_text("0::/kubepods/pod1/c1\n")
+
+    (tmp_path / "cpu.max").write_text("1200000 100000\n")
+
+    _patch_cgroup_fs(monkeypatch, proc_cgroup, tmp_path)
+    assert _cgroup_cpu_limit() == 12.0
+
+    pod_dir = tmp_path / "kubepods" / "pod1"
+    pod_dir.mkdir(parents=True)
+    (pod_dir / "cpu.max").write_text("600000 100000\n")
+
+    assert _cgroup_cpu_limit() == 6.0
+
+
 @pytest.mark.parametrize(
     "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
 )
@@ -251,6 +363,29 @@ def test_async_tensor_h2d_staging(device):
         async_tensor_h2d([1, 2, 3], device=device, dtype=torch.int32),
         torch.tensor([1, 2, 3], dtype=torch.int32, device=device),
     )
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_new_unpooled_stream_is_not_a_pooled_stream() -> None:
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    streams = [new_unpooled_stream(device) for _ in range(40)]
+    assert all(stream.device == device for stream in streams)
+    handles = {stream.native_handle for stream in streams}
+    assert len(handles) == len(streams)
+    pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
+    assert not handles & pooled
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="needs CUDA")
+def test_aux_stream_is_not_a_pooled_stream(monkeypatch) -> None:
+    """The graph_capture() stream comes from torch's pool: if it were the aux
+    stream, work forked to aux_stream() would run on the capture stream."""
+    monkeypatch.setattr("vllm.utils.torch_utils._aux_stream", None)
+    stream = aux_stream()
+    assert stream is not None
+    assert aux_stream() is stream
+    pooled = {torch.cuda.Stream().native_handle for _ in range(64)}
+    assert stream.native_handle not in pooled
 
 
 def test_set_random_seed_differs_per_data_parallel_index():

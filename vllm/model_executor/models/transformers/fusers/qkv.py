@@ -13,6 +13,7 @@ from vllm.model_executor.layers.linear import QKVParallelLinear
 from vllm.model_executor.models.transformers.fusers.base import (
     StackedFuser,
     fused_head_size,
+    qkv_parallel_group,
     shard_merged,
 )
 from vllm.model_executor.models.transformers.fx_utils import (
@@ -194,6 +195,7 @@ class QKVFuser(StackedFuser):
             quant_config=quant_config,
             prefix=maybe_prefix(prefix, self.merged_name),
             return_bias=False,
+            parallel_group=qkv_parallel_group(module),
             disable_tp=not shard_merged(prefix, names, self.o_name, tp_plan),
         )
         logger.debug(

@@ -15,6 +15,7 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_NVFP4,
 )
 from vllm.model_executor.warmup import deep_gemm_warmup
+from vllm.utils.deep_gemm import is_deep_gemm_supported
 
 
 def _block_fp8_layer(n: int, k: int, scale_name: str = "weight_scale"):
@@ -97,17 +98,19 @@ def test_kernel_registers_itself_as_warmup_provider(is_bmm) -> None:
 
 def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> None:
     """Without the MegaMoE model modules loaded, nothing matches and nothing is
-    imported; with them loaded, only DeepSeek-V4, Kimi K3, MiniMax M3 and
-    GLM-5.3-Flash MegaMoE layers match."""
+    imported; with them loaded, only DeepSeek-V4, Kimi K3, MiniMax M3,
+    GLM-5.3-Flash and Inkling2 MegaMoE layers match."""
     name = "vllm.models.deepseek_v4.nvidia.model"
     kimi_name = "vllm.models.kimi_k3.nvidia.model"
     minimax_name = "vllm.models.minimax_m3.nvidia.model"
     glm_name = "vllm.models.glm5next.common.model"
-    for model_module in (name, kimi_name, minimax_name, glm_name):
+    ink_name = "vllm.models.inkling2.nvidia.moe"
+    model_modules = {name, kimi_name, minimax_name, glm_name, ink_name}
+    for model_module in model_modules:
         monkeypatch.delitem(sys.modules, model_module, raising=False)
     other = SimpleNamespace(use_native_mega_moe=True, use_mega_moe=True)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(other)
-    assert not {name, kimi_name, minimax_name, glm_name} & set(sys.modules)
+    assert not model_modules & set(sys.modules)
 
     moe_cls = type("DeepseekV4MoE", (), {})
     monkeypatch.setitem(sys.modules, name, SimpleNamespace(DeepseekV4MoE=moe_cls))
@@ -139,6 +142,12 @@ def test_mega_moe_predicate_matches_only_native_mega_moe_layers(monkeypatch) -> 
     glm_mega.use_mega_moe, glm_fused.use_mega_moe = True, False
     assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(glm_mega)
     assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(glm_fused)
+
+    ink_cls = type("Inkling2MoE", (SimpleNamespace,), {})
+    monkeypatch.setitem(sys.modules, ink_name, SimpleNamespace(Inkling2MoE=ink_cls))
+    ink_mega, ink_other = ink_cls(use_mega_moe=True), ink_cls(use_mega_moe=False)
+    assert deep_gemm_warmup._mega_moe_may_use_deep_gemm(ink_mega)
+    assert not deep_gemm_warmup._mega_moe_may_use_deep_gemm(ink_other)
 
 
 @pytest.mark.parametrize(
@@ -438,3 +447,64 @@ def test_count_warmup_iterations_counts_each_fp8_einsum_shape_once(
     model = SimpleNamespace(modules=lambda: iter(layers))
 
     assert deep_gemm_warmup._count_warmup_iterations(model, 3) == 3
+
+
+def test_sharded_warmup(monkeypatch) -> None:
+    dg, mp = deep_gemm_warmup, monkeypatch.setattr
+    for size, n in ((1, 0), (2, 3), (8, 615)):
+        items, slices = list(range(n)), []
+        for r in range(size):
+            dg._SHARD = [r, size, 0, 0]
+            own = dg._shard(items)
+            dg._SHARD = [r, size, 1, 0]
+            assert sorted(own + dg._shard(items)) == items
+            slices.append(own)
+        dg._SHARD = None
+        assert sorted(sum(slices, [])) == items
+        assert not (n >= size * size > 1) or len(slices[0]) < len(slices[-1])
+    w, tp = SimpleNamespace(world_size=8), SimpleNamespace(world_size=4)
+    ev, mega, compiled = [], [], []
+    mp(torch.distributed, "is_initialized", lambda: True)
+    mp(dg.ps, "model_parallel_is_initialized", lambda: True)
+    mp(dg.ps, "get_world_group", lambda: w)
+    mp(dg.ps, "get_tp_group", lambda: tp)
+    for pp, expected in ((1, w), (2, tp)):
+        mp(dg.ps, "get_pp_group", lambda p=pp: SimpleNamespace(world_size=p))
+        assert dg._get_shard_group() is expected
+    mp(dg, "FP8_GEMM_NT_WARMUP_CACHE", set())
+    mp(dg, "is_global_first_rank", lambda: False)
+    mp(dg, "get_mk_alignment_for_contiguous_layout", lambda: [128, 128])
+    mp(dg, "_get_fp8_gemm_nt_m_values", lambda w, m: [1, 2, 4, 8])
+    mp(dg, "fp8_gemm_nt", lambda a, b, o: ev.append(len(a[0])))
+    mp(dg, "deepgemm_fp8_fp4_mega_moe_warmup", lambda *a: mega.append(1))
+    model = SimpleNamespace(modules=lambda: iter([_block_fp8_layer(256, 128)] * 2))
+    for r in range(4):
+        dg.FP8_GEMM_NT_WARMUP_CACHE.clear()
+        ev.clear()
+        g = SimpleNamespace(rank_in_group=r, world_size=4, barrier=lambda: ev.append(0))
+        mp(dg, "_get_shard_group", lambda g=g: g)
+        dg.deep_gemm_warmup(model, max_tokens=8)
+        bi = ev.index(0)
+        assert sorted(ev[:bi] + ev[bi + 1 :]) == [1, 2, 4, 8]
+        assert torch.Size((256, 128)) in dg.FP8_GEMM_NT_WARMUP_CACHE
+        compiled += ev[:bi]
+    assert sorted(compiled) == [1, 2, 4, 8] and len(mega) == 4
+
+
+@pytest.mark.skipif(not is_deep_gemm_supported(), reason="Requires DeepGEMM kernels")
+def test_kernels_are_compiled_into_vllm_cache_root(
+    vllm_runner, monkeypatch, tmp_path
+) -> None:
+    """A restart that keeps only `VLLM_CACHE_ROOT` finds its kernels again."""
+    monkeypatch.delenv("DG_JIT_CACHE_DIR", raising=False)
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path))
+
+    with vllm_runner(
+        "Qwen/Qwen3-0.6B",
+        quantization="fp8_per_block",
+        linear_backend="deep_gemm",
+        max_model_len=128,
+        max_num_batched_tokens=128,
+        enforce_eager=True,
+    ):
+        assert list(tmp_path.glob("deep_gemm/**/*.cubin"))

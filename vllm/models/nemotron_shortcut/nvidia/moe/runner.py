@@ -7,11 +7,12 @@ only then needs the routed contribution. `begin_staged`, `run_staged_experts`
 and `finish_staged` are three opaque custom ops linked by dependency tensors,
 so torch.compile keeps routing before the mixer and the experts after it.
 
-With data parallelism on the all-gather/reduce-scatter transport, the stages
-also take that transport off the compute stream. A side stream runs the
-routing and the all-gather while the mixer runs, and the reduce-scatter while
-the caller's shared experts run; the experts stage and the finish wait for
-it. The collectives, kernels and results are those of the synchronous path.
+With data parallelism on the all-gather/reduce-scatter or FlashInfer's NVLink
+one-sided all-to-all transport, the stages also take that transport off the
+compute stream. A side stream runs the routing and the dispatch while the
+mixer runs, and the combine while the caller's shared experts run; the experts
+stage and the finish wait for it. The collectives, kernels and results are
+those of the synchronous path.
 """
 
 from collections.abc import Callable, Sequence
@@ -24,25 +25,26 @@ import torch
 from vllm.forward_context import in_piecewise_cudagraph
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+    flashinfer_nvlink_one_sided,
+)
 from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
     MoEPrepareAndFinalizeNaiveDPEPModular,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     MoERunner,
-    _resolve_layer_name,
     get_layer_from_name,
 )
 from vllm.models.nemotron_shortcut.nvidia.moe.experts import (
     DispatchedTokens,
     combine_tokens,
+    dispatch_quantized,
     dispatch_tokens,
-    gather_dispatch,
     quantize_for_dispatch,
     run_experts,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
-    _USE_LAYERNAME,
     LayerName,
     current_stream,
     direct_register_custom_op,
@@ -50,13 +52,9 @@ from vllm.utils.torch_utils import (
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
 if TYPE_CHECKING:
-    from typing import Literal, TypeAlias, overload
+    from typing import Literal, overload
 
     import vllm.model_executor.layers.fused_moe.modular_kernel as mk
-
-    _LayerNameType: TypeAlias = str | LayerName
-else:
-    _LayerNameType = LayerName if _USE_LAYERNAME else str
 
 logger = init_logger(__name__)
 
@@ -76,7 +74,7 @@ class _Routed:
     tokens: DispatchedTokens | None = None
     # Whether the compute stream has yet to wait for that dispatch.
     dispatch_pending: bool = False
-    # Keep the compute stream's buffers alive until it waits for the gather.
+    # Keep the compute stream's buffers alive until it waits for the dispatch.
     quantized: tuple | None = None
 
 
@@ -87,9 +85,10 @@ class _Combined:
     output: torch.Tensor
     pre_transform_trunc_size: int | None
     post_transform_trunc_size: int | None
-    # Set while the side stream reduce-scatters it into `output`: it must live
+    # Set while the side stream combines it into `output`: it must live
     # until the compute stream waits for that.
     fused_output: torch.Tensor | None = None
+    dispatch_inputs: tuple | None = None
 
 
 class StagedDispatch(NamedTuple):
@@ -123,7 +122,11 @@ def _launch_on_side_stream(
     side = _side_streams.get(device)
     if side is None:
         side = _side_streams[device] = torch.cuda.Stream(device)
-    done.record(current_stream())
+    if side.native_handle == current_stream().native_handle:
+        result = launch()
+        done.record(side)
+        return result
+    done.record()
     side.wait_event(done)
     with torch.cuda.stream(side):
         result = launch()
@@ -142,13 +145,12 @@ def _dispatch_quantizes(experts: "mk.FusedMoEExperts") -> bool:
     )
 
 
-def _capturing_graph_piece() -> bool:
-    """Whether a piecewise CUDA graph piece is being captured.
-
-    A piece must join every stream it forks before it ends. A full CUDA graph
-    is one capture of the whole forward pass, in runtime mode NONE or FULL.
+def _capturing_full_graph() -> bool:
+    """Whether a full CUDA graph is being captured: one capture of the whole
+    forward pass, in runtime mode NONE or FULL. A piecewise graph piece, by
+    contrast, must join every stream it forks before it ends.
     """
-    return torch.cuda.is_current_stream_capturing() and in_piecewise_cudagraph()
+    return torch.cuda.is_current_stream_capturing() and not in_piecewise_cudagraph()
 
 
 class NemotronShortcutMoERunner(MoERunner):
@@ -164,14 +166,13 @@ class NemotronShortcutMoERunner(MoERunner):
             raise ValueError("pass the shared experts output to finish_staged")
         if self.moe_config.is_sequence_parallel:
             raise NotImplementedError("staged MoE does not support sequence parallel")
+        self.early_experts = False
+        # Join before the mixer op in full graphs too: NVFP4 KV compaction
+        # races with concurrent kernels before FlashInfer#11237.
+        self.joins_in_full_graph = False
         slots = 2 if self.enable_dbo else 1
         self._routed: list[_Routed | None] = [None] * slots
         self._combined: list[_Combined | None] = [None] * slots
-
-    def _op_layer_name(self) -> _LayerNameType:
-        # Always the real name: the shared "from_forward_context" counter
-        # counts one call per MoE layer.
-        return LayerName(self.layer_name) if _USE_LAYERNAME else self.layer_name
 
     @property
     def _slot(self) -> int:
@@ -191,23 +192,25 @@ class NemotronShortcutMoERunner(MoERunner):
     def overlaps_transport(self) -> bool:
         """Whether the dispatch and the combine run on the side stream.
 
-        Only the all-gather/reduce-scatter transport, the one these experts
-        use with DP. DBO overlaps it with the other microbatch instead, and
-        PCP adds collectives outside the kernel. MoE LoRA is wired through
-        `FusedMoEKernel.apply`, which the side-stream path does not call.
-        NVFP4 experts quantize on the compute stream and overlap only the
-        all-gather (see `_begin_impl`).
+        Only the DP transports these experts take: all-gather/reduce-scatter
+        and the one-sided all-to-all. DBO overlaps them with the other
+        microbatch instead, and PCP adds collectives outside the kernel.
+        MoE LoRA is wired through `FusedMoEKernel.apply`, which the side-stream
+        path does not call. NVFP4 experts quantize on the compute stream and
+        overlap only the transport (see `_begin_impl`).
         """
         kernel = self._quant_method.moe_kernel
+        transports = (
+            MoEPrepareAndFinalizeNaiveDPEPModular,
+            flashinfer_nvlink_one_sided.FlashInferNVLinkOneSidedPrepareAndFinalize,
+        )
         return (
             current_platform.is_cuda()
             and not self.enable_dbo
             and not self.moe_config.is_lora_enabled
             and self.moe_config.pcp_size == 1
             and kernel is not None
-            and isinstance(
-                kernel.prepare_finalize, MoEPrepareAndFinalizeNaiveDPEPModular
-            )
+            and isinstance(kernel.prepare_finalize, transports)
         )
 
     def begin_staged(
@@ -221,25 +224,29 @@ class NemotronShortcutMoERunner(MoERunner):
         transform's static FP8 input (resid_quant.py)."""
         if fc1_input_fp8 is None:
             dependency = torch.ops.vllm.nemotron_shortcut_moe_begin(
-                hidden_states, router_logits, self._op_layer_name()
+                hidden_states, router_logits, LayerName(self.layer_name)
             )
         else:
             dependency = torch.ops.vllm.nemotron_shortcut_moe_begin_q(
-                hidden_states, fc1_input_fp8, router_logits, self._op_layer_name()
+                hidden_states, fc1_input_fp8, router_logits, LayerName(self.layer_name)
             )
         return StagedDispatch(dependency, hidden_states, router_logits)
 
     def receive_staged(
         self, dispatch: StagedDispatch, projections: Sequence[torch.Tensor]
     ) -> StagedDispatch:
-        """Wait for the dispatch if a piecewise CUDA graph piece is captured.
+        """Wait for the dispatch unless a full CUDA graph is being captured
+        (and `joins_in_full_graph` is off).
 
-        Callers place this after `projections` and before the op that ends the
-        piece (an attention or GDP op), so the dispatch still overlaps the
-        projections. Otherwise the experts stage waits, after the whole mixer.
+        Callers place this after `projections` and before the op that ends a
+        piecewise graph piece (an attention or GDP op), so the dispatch still
+        overlaps the projections. In a full-graph capture the experts stage
+        waits instead, after the whole mixer. Eager steps, including the eager
+        warmup before each full-graph capture, join here too, so the side
+        stream never runs concurrently with the mixer's attention or GDP op.
         """
         dependency = torch.ops.vllm.nemotron_shortcut_moe_receive(
-            dispatch.dependency, list(projections), self._op_layer_name()
+            dispatch.dependency, list(projections), LayerName(self.layer_name)
         )
         return StagedDispatch(
             dependency, dispatch.hidden_states, dispatch.router_logits
@@ -254,7 +261,7 @@ class NemotronShortcutMoERunner(MoERunner):
             current_path_output,
             dispatch.hidden_states,
             dispatch.router_logits,
-            self._op_layer_name(),
+            LayerName(self.layer_name),
         )
 
     def finish_staged(
@@ -268,7 +275,7 @@ class NemotronShortcutMoERunner(MoERunner):
         `output_template` gives the result's shape and dtype.
         """
         return torch.ops.vllm.nemotron_shortcut_moe_finish(
-            dependency, output_template, shared_output, self._op_layer_name()
+            dependency, output_template, shared_output, LayerName(self.layer_name)
         )
 
     def finish_staged_split(
@@ -280,7 +287,7 @@ class NemotronShortcutMoERunner(MoERunner):
         """`finish_staged` without the final add: returns (reduced shared output,
         transformed routed output); their bf16 sum is `finish_staged`'s result."""
         return torch.ops.vllm.nemotron_shortcut_moe_finish_split(
-            dependency, output_template, shared_output, self._op_layer_name()
+            dependency, output_template, shared_output, LayerName(self.layer_name)
         )
 
     def _begin_impl(
@@ -297,22 +304,24 @@ class NemotronShortcutMoERunner(MoERunner):
                 "the FP8 routed read needs the synchronous route"
             )
             logger.info_once(
-                "Nemotron Shortcut MoE: all-gather and reduce-scatter run on a "
+                "Nemotron Shortcut MoE: the EP dispatch and combine run on a "
                 "side stream, overlapped with the mixer and the shared experts"
             )
             kernel = self._quant_method.moe_kernel
             assert kernel is not None
+            early = self.early_experts and _capturing_full_graph()
             if _dispatch_quantizes(kernel.fused_experts):
                 # With the entire NVFP4 dispatch on the side stream, CUDA
                 # graph capture hit an illegal memory access. Keep routing
-                # and quantization together so only the gather crosses streams.
+                # and quantization together so only the transport crosses
+                # streams.
                 routed = self._route(hidden_states, router_logits, dispatch=False)
                 quantized = quantize_for_dispatch(kernel, routed.hidden_states)
 
-                def gather() -> DispatchedTokens:
+                def dispatch() -> DispatchedTokens:
                     # The DP chunk sizes the collective takes.
                     with self._sequence_parallel_context():
-                        return gather_dispatch(
+                        return dispatch_quantized(
                             kernel,
                             routed.hidden_states,
                             quantized,
@@ -321,17 +330,31 @@ class NemotronShortcutMoERunner(MoERunner):
                         )
 
                 routed.tokens = _launch_on_side_stream(
-                    hidden_states.device, self._dispatch_done, gather
+                    hidden_states.device, self._dispatch_done, dispatch
                 )
                 routed.quantized = quantized
             else:
-                # The mixer reads neither the routing nor the dispatch.
+                if early:
+                    # Inductor can reuse both inputs before the combine joins.
+                    hidden_states = hidden_states.clone()
+                    router_logits = router_logits.clone()
                 routed = _launch_on_side_stream(
                     hidden_states.device,
                     self._dispatch_done,
                     lambda: self._route(hidden_states, router_logits, dispatch=True),
                 )
-            routed.dispatch_pending = True
+            if early:
+                assert routed.tokens is not None
+                side = _side_streams[hidden_states.device]
+                with torch.cuda.stream(side), self._sequence_parallel_context():
+                    # Keep the PDL expert kernel from starting before NCCL finishes.
+                    routed.tokens.topk_ids.new_full((1,), 1)
+                    combined = self._run_dispatched_experts(routed, routed.tokens)
+                routed.tokens = None
+                combined.dispatch_inputs = (routed, hidden_states, router_logits)
+                self._combined[slot] = combined
+            else:
+                routed.dispatch_pending = True
         else:
             routed = self._route(
                 hidden_states,
@@ -411,8 +434,10 @@ class NemotronShortcutMoERunner(MoERunner):
         routed = self._routed[self._slot]
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
-        if routed.dispatch_pending and _capturing_graph_piece():
-            current_stream().wait_event(self._dispatch_done)
+        if routed.dispatch_pending and (
+            self.joins_in_full_graph or not _capturing_full_graph()
+        ):
+            self._dispatch_done.wait()
             routed.dispatch_pending = False
 
     def _experts_impl(self, dependency: torch.Tensor) -> torch.Tensor:
@@ -421,6 +446,8 @@ class NemotronShortcutMoERunner(MoERunner):
         if routed is None:
             raise RuntimeError(f"{self.layer_name}: begin_staged was not called")
         self._routed[slot] = None
+        if self._combined[slot] is not None:
+            return torch.empty_like(dependency)
         with self._sequence_parallel_context():
             if routed.tokens is None:
                 combined = self._run_experts(routed)
@@ -447,14 +474,14 @@ class NemotronShortcutMoERunner(MoERunner):
         self, routed: _Routed, tokens: DispatchedTokens
     ) -> _Combined:
         if routed.dispatch_pending:
-            current_stream().wait_event(self._dispatch_done)
+            self._dispatch_done.wait()
         kernel = self._quant_method.moe_kernel
         assert kernel is not None
         fused_output = run_experts(
             kernel, self.routed_experts, tokens, self.routed_experts.activation
         )
         output = fused_output.new_empty(tokens.output_shape)
-        # The caller's shared experts overlap the reduce-scatter.
+        # The caller's shared experts overlap the combine.
         _launch_on_side_stream(
             output.device,
             self._combine_done,
@@ -488,7 +515,7 @@ class NemotronShortcutMoERunner(MoERunner):
             raise RuntimeError(f"{self.layer_name}: run_staged_experts was not called")
         self._combined[slot] = None
         if combined.fused_output is not None:
-            current_stream().wait_event(self._combine_done)
+            self._combine_done.wait()
         # The same steps as MoERunner.forward after its custom op.
         output = combined.output
         if combined.pre_transform_trunc_size is not None:
@@ -524,8 +551,8 @@ class NemotronShortcutMoERunner(MoERunner):
         )
 
 
-def _runner(layer_name: _LayerNameType) -> NemotronShortcutMoERunner:
-    runner = get_layer_from_name(_resolve_layer_name(layer_name))
+def _runner(layer_name: LayerName) -> NemotronShortcutMoERunner:
+    runner = get_layer_from_name(layer_name)
     assert isinstance(runner, NemotronShortcutMoERunner)
     return runner
 
@@ -533,7 +560,7 @@ def _runner(layer_name: _LayerNameType) -> NemotronShortcutMoERunner:
 def _begin(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     return _runner(layer_name)._begin_impl(hidden_states, router_logits)
 
@@ -541,7 +568,7 @@ def _begin(
 def _begin_fake(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     return hidden_states.new_empty(0)
 
@@ -549,7 +576,7 @@ def _begin_fake(
 def _receive(
     dependency: torch.Tensor,
     projections: list[torch.Tensor],
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     # `projections` is only an ordering input.
     _runner(layer_name)._receive_impl()
@@ -559,7 +586,7 @@ def _receive(
 def _receive_fake(
     dependency: torch.Tensor,
     projections: list[torch.Tensor],
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     return torch.empty_like(dependency)
 
@@ -569,7 +596,7 @@ def _experts(
     current_path_output: torch.Tensor,
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     # Only `dependency` is read: `current_path_output` orders the op after the
     # mixer, and the routing inputs stay alive while the side stream reads them.
@@ -581,7 +608,7 @@ def _experts_fake(
     current_path_output: torch.Tensor,
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     return torch.empty_like(dependency)
 
@@ -590,7 +617,7 @@ def _begin_q(
     hidden_states: torch.Tensor,
     fc1_input_fp8: torch.Tensor,
     router_logits: torch.Tensor,
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     return _runner(layer_name)._begin_impl(hidden_states, router_logits, fc1_input_fp8)
 
@@ -599,7 +626,7 @@ def _begin_q_fake(
     hidden_states: torch.Tensor,
     fc1_input_fp8: torch.Tensor,
     router_logits: torch.Tensor,
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     return hidden_states.new_empty(0)
 
@@ -608,7 +635,7 @@ def _finish(
     dependency: torch.Tensor,
     output_template: torch.Tensor,
     shared_output: torch.Tensor | None,
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     output = _runner(layer_name)._finish_impl(shared_output)
     # The fake returns the template's dtype; keep the real op to it.
@@ -619,7 +646,7 @@ def _finish_fake(
     dependency: torch.Tensor,
     output_template: torch.Tensor,
     shared_output: torch.Tensor | None,
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> torch.Tensor:
     return torch.empty_like(output_template)
 
@@ -628,7 +655,7 @@ def _finish_split(
     dependency: torch.Tensor,
     output_template: torch.Tensor,
     shared_output: torch.Tensor,
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     shared, output = _runner(layer_name)._finish_impl(shared_output, split=True)
     shared = shared.to(output_template.dtype)
@@ -646,7 +673,7 @@ def _finish_split_fake(
     dependency: torch.Tensor,
     output_template: torch.Tensor,
     shared_output: torch.Tensor,
-    layer_name: _LayerNameType,
+    layer_name: LayerName,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.empty_like(output_template), torch.empty_like(output_template)
 

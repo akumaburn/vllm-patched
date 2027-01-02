@@ -9,6 +9,12 @@ It's a living document, updated as new features and datasets become available.
 
     For benchmarking production vLLM servers, we recommend [GuideLLM](https://github.com/vllm-project/guidellm), an established performance benchmarking framework with live progress updates and automatic report generation. It is also more flexible than `vllm bench serve` in terms of dataset loading, request formatting, and workload patterns.
 
+## Latency Benchmark
+
+`vllm bench latency` measures a batch using synthetic token prompts. Prompt token
+IDs are sampled below both 10,000 and the model's vocabulary size, including when
+`--skip-tokenizer-init` is enabled.
+
 ## Model Forward Benchmark
 
 For exact-batch model timing, including steady-state pipeline-parallel forwards,
@@ -200,6 +206,15 @@ P99 ITL (ms):                            8.39
     within the run, so interpret cache metrics in the context of the workload.
     If cache reuse is not intended, vary `--seed`, reset or restart the server,
     or use `vllm bench sweep serve`, which resets server caches between runs.
+
+#### Failed Requests
+
+When a measured request fails, the Python `vllm bench serve` client reports
+failures by HTTP status. `--save-result` includes the same counts in
+`failed_by_status` (for example, `{"429": 2, "503": 1, "unknown": 1}`) without
+requiring `--save-detailed`. `unknown` means the client recorded no HTTP status,
+for example after a connection error or an invalid stream. Readiness checks,
+warmups, and probes are excluded. The field is omitted if all requests succeed.
 
 #### Understanding the Latency Metrics
 
@@ -924,6 +939,17 @@ Throughput: 7.15 requests/s, 4647.50 total tokens/s, 1072.50 output tokens/s
 Total num prompt tokens:  5000
 Total num output tokens:  1500
 ```
+
+With `--backend hf`, variable-length prompts are left-padded and the tokenizer's
+attention mask is passed to the model. If the tokenizer has no padding token,
+the benchmark uses its end-of-sequence token for padding. Each sequence stops at its
+request's output length or at EOS, whichever comes first; finished sequences
+remain padded in the static batch. Models without an EOS stopping condition
+are batched only with requests of the same output length.
+
+With `--backend hf`, output token counts include every sequence generated for
+each prompt with `--n`. The count includes the end-of-sequence token and excludes
+batch padding after EOS or the request's output length.
 
 #### VisionArena Benchmark for Vision Language Models
 

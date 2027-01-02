@@ -33,6 +33,7 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.mamba.abstract import (
+    MambaBase,
     get_mamba_prefill_checkpoint_alignment,
 )
 from vllm.model_executor.layers.mamba.checkpoint import (
@@ -42,6 +43,7 @@ from vllm.model_executor.layers.mamba.checkpoint import (
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
+    create_conv_temporal_state_spec,
     is_conv_state_dim_first,
 )
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
@@ -73,8 +75,8 @@ from vllm.third_party.flash_linear_attention.ops.utils import (
 )
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
     _resolve_layer_name,
     async_tensor_h2d,
     current_stream,
@@ -82,6 +84,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import MambaSpec
 
 logger = init_logger(__name__)
 
@@ -389,7 +392,7 @@ def gated_delta_net_prefill_cudnn_in_pool(
         assert state_checkpoints is not None
         variant_pack[tensors["state_checkpoints"]] = state_checkpoints
     workspace = torch.empty(workspace_size, dtype=torch.uint8, device=q.device)
-    handle = get_handle(q.device, current_stream())
+    handle = get_handle(q.device, current_stream().native_handle)
     execute_graph(graph, variant_pack, workspace, handle)
     return output
 
@@ -775,6 +778,40 @@ def _triton_gdp_decode_fp32_state(
         num_stages=1,
     )
 
+_GroupWindowSlots = tuple[
+    torch.Tensor, torch.Tensor, int, tuple[torch.Tensor, torch.Tensor]
+]
+_WINDOW_SLOTS: tuple[object, list[_GroupWindowSlots]] | None = None
+
+
+def group_window_slots(
+    metadata: GDNAttentionMetadata,
+    state_indices: torch.Tensor,
+    num_accepted_tokens: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build `cake_window_slots` once per KV-cache group per forward."""
+    global _WINDOW_SLOTS
+    context = get_forward_context()
+    if _WINDOW_SLOTS is None or _WINDOW_SLOTS[0] is not context:
+        _WINDOW_SLOTS = (context, [])
+    group_indices = metadata.spec_state_indices_tensor
+    accepted = metadata.num_accepted_tokens
+    assert group_indices is not None and accepted is not None, (
+        f"Speculative windows need slots and accepted counts, got {group_indices=} "
+        f"{accepted=}"
+    )
+    num_windows = state_indices.shape[0]
+    for key_indices, key_accepted, key_windows, slots in _WINDOW_SLOTS[1]:
+        if (
+            key_indices is group_indices
+            and key_accepted is accepted
+            and key_windows == num_windows
+        ):
+            return slots
+    slots = cake_window_slots(state_indices, num_accepted_tokens)
+    _WINDOW_SLOTS[1].append((group_indices, accepted, num_windows, slots))
+    return slots
+
 
 def gated_delta_net_decode_fp32_state(
     q: torch.Tensor,
@@ -789,6 +826,7 @@ def gated_delta_net_decode_fp32_state(
     state_indices: torch.Tensor,
     num_accepted_tokens: torch.Tensor | None,
     output: torch.Tensor,
+    window_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """`gated_delta_net_decode` over a float32 `ssm_state`, in FlashInfer's Cake
     Gated DeltaProduct kernel, which applies each token's updates without
@@ -810,6 +848,8 @@ def gated_delta_net_decode_fp32_state(
             negative slots are skipped.
         num_accepted_tokens: [sequences] accepted token counts per window, or None.
         output: [tokens, heads, value_dim], written in place.
+        window_slots: optional precomputed (snapshot_slots, read_slots) from
+            `group_window_slots`, skipping the per-call `cake_window_slots`.
 
     """
     num_tokens, num_heads, key_dim = q.shape
@@ -837,6 +877,8 @@ def gated_delta_net_decode_fp32_state(
     if width == 1:
         # Decodes update their slot in place, without snapshots.
         read_slots, snapshot_slots = state_indices[:, 0], None
+    elif window_slots is not None:
+        snapshot_slots, read_slots = window_slots
     else:
         assert num_accepted_tokens is not None, "Windows need their accepted counts"
         snapshot_slots, read_slots = cake_window_slots(
@@ -1142,6 +1184,16 @@ class MistralGDPAttention(GatedDeltaNetAttention):
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         return self.state_dtype(self.model_config.dtype, self.cache_config)
 
+    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
+        return create_conv_temporal_state_spec(
+            MambaBase.get_kv_cache_spec(self, vllm_config),
+            {
+                "q": self.q_dim // self.tp_size,
+                "k": self.k_dim // self.tp_size,
+                "v": self.v_dim // self.tp_size,
+            },
+        )
+
     def _cake_supports_windows(self, num_tokens: int) -> bool:
         """Whether `gated_delta_net_decode_fp32_state` runs this layer's windows of
         `num_tokens` tokens: Cake keeps float32 states only and supports 128-dim
@@ -1404,6 +1456,20 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         assert isinstance(weight, torch.Tensor), (
             f"Expected an unquantized decay/beta weight, got {type(weight)}"
         )
+        kv_out = window_slots = None
+        if (
+            num_accepted is not None
+            and state_indices.shape[1] in self.cake_windows
+            and num_tokens == state_indices.numel()
+        ):
+            k_out = mixed_qkv.new_empty(
+                num_tokens, self.num_householder, self.local_k_heads, self.head_k_dim
+            )
+            v_out = mixed_qkv.new_empty(
+                num_tokens, self.num_householder, self.local_v_heads, self.head_v_dim
+            )
+            kv_out = (k_out, v_out)
+            window_slots = group_window_slots(metadata, state_indices, num_accepted)
         decay, beta_logits = gdn_decode_prep(
             mixed_qkv,
             conv_state,
@@ -1416,6 +1482,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             NULL_BLOCK_ID,
             query_start_loc=conv_qsl,
             num_accepted_tokens=num_accepted,
+            kv_out=kv_out,
         )
         self._decode(
             mixed_qkv,
@@ -1425,6 +1492,8 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             query_start_loc,
             num_accepted,
             output[:num_tokens],
+            kv_out,
+            window_slots,
         )
 
     def _forward_core(
@@ -1567,13 +1636,19 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         query_start_loc: torch.Tensor,
         num_accepted_tokens: torch.Tensor | None,
         output: torch.Tensor,
+        kv_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+        window_slots: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         """The delta rule over convolved windows of tokens, in Cake when it runs
         their width and every window is full. Ragged windows, where a proposer
         drafted fewer tokens, take FLA, which reads them from `query_start_loc`.
         Updates their slots and writes their outputs in place. `beta_logits` are
-        [tokens, heads, householder]."""
+        [tokens, heads, householder]. `kv_out` holds `gdn_decode_prep`'s
+        update-major k and v instead of `mixed_qkv`; `window_slots` are the
+        windows' `cake_window_slots`."""
         q, k, v = self._split_qkv(mixed_qkv)
+        if kv_out is not None:
+            k, v = kv_out[0].transpose(1, 2), kv_out[1].transpose(1, 2)
         ssm_state = self.kv_cache[1]
         if (
             state_indices.shape[1] in self.cake_windows
@@ -1592,6 +1667,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
                 state_indices,
                 num_accepted_tokens,
                 output,
+                window_slots,
             )
             return
         g, beta = self._gates(decay, beta_logits)
@@ -1755,7 +1831,7 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             ],
             dim=-1,
         )
-        layer_name = _encode_layer_name(self.prefix)
+        layer_name = LayerName(self.prefix)
         decay_beta = (
             torch.ops.vllm.mistral5_gdp_decay_beta(
                 hidden_states,

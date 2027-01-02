@@ -50,9 +50,8 @@ from vllm.platforms import current_platform
 from vllm.transformers_utils.config import set_default_rope_theta
 from vllm.transformers_utils.repo_utils import get_hf_file_bytes
 from vllm.utils.torch_utils import (
+    LayerName,
     LayerNameType,
-    _encode_layer_name,
-    _resolve_layer_name,
     direct_register_custom_op,
 )
 from vllm.v1.attention.backend import AttentionType
@@ -258,9 +257,7 @@ def dflash_qknorm_rope_kv_insert(
     A custom op so the slot mapping is read when it runs: read in the compiled
     forward, it is fixed at trace time, when the draft layers have none.
     """
-    _, layer, kv_cache, slot_mapping = get_attention_context(
-        _resolve_layer_name(layer_name)
-    )
+    _, layer, kv_cache, slot_mapping = get_attention_context(layer_name)
     head_dim, cache_dtype = layer.head_size, layer.kv_cache_dtype
     if slot_mapping is None or kv_cache.numel() == 0:  # no cache to write yet
         slot_mapping, cache_dtype = positions[:0], "auto"
@@ -336,11 +333,12 @@ class DFlashQwen3Attention(nn.Module):
         prefix: str = "",
         attn_type: str = AttentionType.DECODER,
         query_pre_quantized: bool = False,
+        disable_tp: bool = False,
     ) -> None:
         super().__init__()
         self.layer_name = prefix
         self.hidden_size = hidden_size
-        tp_size = get_tensor_model_parallel_world_size()
+        tp_size = 1 if disable_tp else get_tensor_model_parallel_world_size()
         self.total_num_heads = num_heads
         assert self.total_num_heads % tp_size == 0
         self.num_heads = self.total_num_heads // tp_size
@@ -364,6 +362,7 @@ class DFlashQwen3Attention(nn.Module):
             bias=attention_bias,
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
+            disable_tp=disable_tp,
         )
         self.o_proj = RowParallelLinear(
             self.total_num_heads * self.head_dim,
@@ -371,6 +370,7 @@ class DFlashQwen3Attention(nn.Module):
             bias=attention_bias,  # DFlash has o_proj bias when using attention bias
             quant_config=quant_config,
             prefix=f"{prefix}.o_proj",
+            disable_tp=disable_tp,
         )
 
         self.rotary_emb = get_rope(
@@ -463,7 +463,7 @@ class DFlashQwen3Attention(nn.Module):
                 positions,
                 self.q_size,
                 self.q_norm.variance_epsilon,
-                _encode_layer_name(self.attn.layer_name),
+                LayerName(self.attn.layer_name),
             )
             output, _ = self.o_proj(self.attn(q, None, None))
             return output
@@ -521,6 +521,8 @@ class DFlashQwen3DecoderLayer(nn.Module):
         # acceptance collapses and nothing errors -- so a checkpoint that was
         # distilled the other way has to say so here.
         is_neox_style = getattr(config, "is_neox_style", True)
+        # draft_tensor_parallel_size=1 under a TP target: replicate the layer.
+        disable_tp = vllm_config.parallel_config.tensor_parallel_size == 1
 
         self.self_attn = DFlashQwen3Attention(
             hidden_size=self.hidden_size,
@@ -540,6 +542,7 @@ class DFlashQwen3DecoderLayer(nn.Module):
             rope_parameters=config.rope_parameters,
             prefix=f"{prefix}.self_attn",
             attn_type=attn_type,
+            disable_tp=disable_tp,
         )
         self.mlp = Qwen3MLP(
             hidden_size=self.hidden_size,
@@ -547,6 +550,7 @@ class DFlashQwen3DecoderLayer(nn.Module):
             hidden_act=config.hidden_act,
             quant_config=quant_config,
             prefix=f"{prefix}.mlp",
+            disable_tp=disable_tp,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
