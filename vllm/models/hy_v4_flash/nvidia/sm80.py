@@ -88,9 +88,13 @@ def sm80_sparse_mla(
         latent = (
             latent.view(t, k, _LATENT // _TILE, _TILE) * tile_scale.unsqueeze(-1)
         ).view(t, k, _LATENT)
+        # A padded slot reads row 0, which may hold uninitialized bytes (NaN or
+        # inf once decoded); zero it so a zero weight cannot turn into NaN.
+        latent.masked_fill_(~valid.unsqueeze(-1), 0.0)
         rope = (
             picked[..., _LATENT + _SCALE_BYTES :].contiguous().view(torch.bfloat16)
         ).to(q.dtype)
+        rope.masked_fill_(~valid.unsqueeze(-1), 0.0)
         q_chunk = q[start:end]
         scores = torch.bmm(q_chunk[..., :_LATENT], latent.transpose(1, 2)).float()
         scores += torch.bmm(q_chunk[..., _LATENT:], rope.transpose(1, 2)).float()

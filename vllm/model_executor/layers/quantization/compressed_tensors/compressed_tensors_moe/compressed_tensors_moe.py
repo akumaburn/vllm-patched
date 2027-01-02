@@ -89,6 +89,19 @@ class CompressedTensorsMoEMethod(FusedMoEMethodBase):
         # are supported + check if the layer is being ignored.
         weight_quant = scheme_dict.get("weights")
         input_quant = scheme_dict.get("input_activations")
+        if (
+            input_quant is not None
+            and current_platform.is_cuda()
+            and not current_platform.has_device_capability(90)
+            and quant_config._is_fp8_w4a8(weight_quant, input_quant)
+        ):
+            # The INT4 x FP8-activation grouped GEMMs need Hopper. Below it, run
+            # the same INT4 weights on Marlin with unquantized activations.
+            logger.info_once(
+                "W4A8 FP8 MoE needs compute capability 9.0; serving the INT4 "
+                "experts with 16-bit activations (WNA16) instead."
+            )
+            input_quant = None
         format = scheme_dict.get("format")
 
         if quant_config._is_mxfp4_w4a8_fp8(weight_quant, input_quant):
