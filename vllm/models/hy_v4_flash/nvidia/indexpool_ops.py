@@ -11,6 +11,8 @@ from typing import Any
 import torch
 
 from vllm.model_executor.layers.indexer_topk import SparseIndexerTopk
+from vllm.models.mistral.mistral5.nvidia.sm80_fp8 import f32_to_e4m3_bits
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.math_utils import round_up
 
@@ -70,6 +72,20 @@ def _rope_frequency(
 
 
 @triton.jit
+def _native_e4m3_bits(x):
+    return x.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+
+
+# Triton has no fp8e4nv type below compute capability 8.9; encode with integers.
+# `has_device_capability` reads NVML and does not initialize CUDA at import.
+_e4m3_bits = (
+    _native_e4m3_bits
+    if current_platform.has_device_capability((8, 9))
+    else f32_to_e4m3_bits
+)
+
+
+@triton.jit
 def _rotate_fwht_quantize(a0, a1, even, odd, frequency, BM: tl.constexpr):
     """RoPE the last 64 lanes, then FWHT and power-of-two FP8 quantize.
 
@@ -100,10 +116,10 @@ def _rotate_fwht_quantize(a0, a1, even, odd, frequency, BM: tl.constexpr):
     ratio = tldevice.div_rn(tl.maximum(amax, 1e-4), 448.0)
     scale = tldevice.exp2(tldevice.ceil(tldevice.log2(ratio)))
     inverse = (1.0 / scale)[:, None]
-    q0 = tl.clamp(y0 * inverse, -448.0, 448.0).to(tl.float8e4nv)
-    q1 = tl.clamp(y1 * inverse, -448.0, 448.0).to(tl.float8e4nv)
-    q2 = tl.clamp(y2 * inverse, -448.0, 448.0).to(tl.float8e4nv)
-    q3 = tl.clamp(y3 * inverse, -448.0, 448.0).to(tl.float8e4nv)
+    q0 = _e4m3_bits(tl.clamp(y0 * inverse, -448.0, 448.0))
+    q1 = _e4m3_bits(tl.clamp(y1 * inverse, -448.0, 448.0))
+    q2 = _e4m3_bits(tl.clamp(y2 * inverse, -448.0, 448.0))
+    q3 = _e4m3_bits(tl.clamp(y3 * inverse, -448.0, 448.0))
     return q0, q1, q2, q3, scale
 
 
@@ -112,10 +128,10 @@ def _store_quant(Out, row_offset, q0, q1, q2, q3, mask):
     col = tl.arange(0, 32)[None, :]
     base = Out + row_offset[:, None] + col
     mask = mask[:, None]
-    tl.store(base, q0.to(tl.uint8, bitcast=True), mask)
-    tl.store(base + 32, q1.to(tl.uint8, bitcast=True), mask)
-    tl.store(base + 64, q2.to(tl.uint8, bitcast=True), mask)
-    tl.store(base + 96, q3.to(tl.uint8, bitcast=True), mask)
+    tl.store(base, q0, mask)
+    tl.store(base + 32, q1, mask)
+    tl.store(base + 64, q2, mask)
+    tl.store(base + 96, q3, mask)
 
 
 @triton.jit

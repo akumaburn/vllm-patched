@@ -89,11 +89,18 @@ class HYV4FlashAttention(HYV4MLAAttention):
         self.gated_mla = config.gated_mla
         self.learnable_sink = config.learnable_sink
         capability = current_platform.get_device_capability()
-        if capability is None or capability.major not in (9, 10, 12):
-            raise NotImplementedError("Flash MLA requires Hopper or Blackwell GPUs")
+        if capability is None or capability.major not in (8, 9, 10, 12):
+            raise NotImplementedError(
+                "Flash MLA requires Ampere, Ada, Hopper or Blackwell GPUs"
+            )
         sparse_backend: type[AttentionBackend]
         swa_backend: type[AttentionBackend]
-        if capability.major == 12:
+        if capability.major == 8:
+            # Ampere / Ada: no FlashMLA or FlashInfer sparse kernel; PyTorch ops.
+            from .sm80 import FlashSM80SparseBackend, FlashSM80SWABackend
+
+            sparse_backend, swa_backend = FlashSM80SparseBackend, FlashSM80SWABackend
+        elif capability.major == 12:
             # RTX 50 / RTX PRO Blackwell and DGX Spark: FlashInfer's SM120 kernels
             from .sm120 import FlashSM120SparseBackend, FlashSM120SWABackend
 

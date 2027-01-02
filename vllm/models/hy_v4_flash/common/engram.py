@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Flash frozen n-gram embeddings with TP head sharding and V2 lookback."""
 
+import os
 from collections.abc import Iterable
 
 import numpy as np
@@ -198,9 +199,27 @@ class FlashNgramHashState(nn.Module):
         )
 
 
+def _file_region(ptr: int) -> tuple[str, int]:
+    """Path and file offset backing address `ptr`, from `/proc/self/maps`."""
+    with open("/proc/self/maps") as maps:
+        for line in maps:
+            fields = line.split(maxsplit=5)
+            low, high = (int(bound, 16) for bound in fields[0].split("-"))
+            if low <= ptr < high:
+                path = fields[5].rstrip("\n") if len(fields) > 5 else ""
+                return path, ptr - low + int(fields[2], 16)
+    return "", 0
+
+
 class FlashEmbedding(nn.Module):
-    def __init__(self, sizes, dim, dtype, cpu_offload):
+    def __init__(self, sizes, dim, dtype, cpu_offload, disk_offload=False):
         super().__init__()
+        # Disk offload: the table stays in its checkpoint file and each step's
+        # rows are read on the host. It takes precedence over cpu_offload.
+        self.disk_offload = disk_offload
+        self._disk_rows: np.memmap | None = None
+        if disk_offload:
+            cpu_offload, dtype = False, None
         self.tp_size = get_tensor_model_parallel_world_size()
         self.head_start, self.head_end = head_range(
             sizes, self.tp_size, get_tensor_model_parallel_rank()
@@ -274,6 +293,9 @@ class FlashEmbedding(nn.Module):
             )
         if parameter.numel() and parameter.dtype != value.dtype:
             raise ValueError("Engram table dtype changed during weight reload")
+        if self.disk_offload:
+            self._bind_file(value)
+            return
         if is_weight:
             if (
                 value.dtype != torch.float8_e4m3fn
@@ -301,6 +323,74 @@ class FlashEmbedding(nn.Module):
             )
         self._uva_weight = None
         self._uva_scale = None
+
+    def _bind_file(self, value: torch.Tensor) -> None:
+        """Map the checkpoint file region holding the table; load nothing."""
+        if value.dtype != torch.bfloat16:
+            raise ValueError("Flash Engram disk_offload requires a BF16 table")
+        path, offset = _file_region(value.data_ptr())
+        size = value.numel() * value.element_size()
+        if (
+            not path.startswith("/")
+            or not os.path.isfile(path)
+            or offset + size > os.path.getsize(path)
+        ):
+            raise ValueError(
+                "Flash Engram disk_offload needs a memory-mapped checkpoint "
+                "tensor; load safetensors with the default lazy strategy"
+            )
+        # A read-only file mapping: touched rows live in the page cache, which
+        # the kernel reclaims under pressure without swapping.
+        self._disk_rows = np.memmap(
+            path, dtype=np.uint16, mode="r", offset=offset, shape=tuple(value.shape)
+        )
+        logger.info(
+            "Flash Engram table left on disk: %s @ %d (%.1f GiB)",
+            path,
+            offset,
+            size / 2**30,
+        )
+
+    def disk_lookup(
+        self,
+        hashes: torch.Tensor,
+        gamma: torch.Tensor,
+        dtype: torch.dtype,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """`lookup_norm` for a table on disk.
+
+        Reads this rank's distinct rows for the step on the host, stages them
+        on the device and normalizes them there. Synchronizes the current
+        stream, so it must not run inside a CUDA graph capture.
+        """
+        local = hashes[:, self.head_start : self.head_end]
+        if self._disk_rows is None:  # dummy weights
+            staged = torch.zeros((1, self.dim), dtype=torch.bfloat16, device=hashes.device)
+            return lookup_norm(
+                staged, None, torch.full_like(local, -1), 0, 1, gamma, dtype, out=out
+            )
+        buckets = local.cpu().numpy()
+        owned = (buckets >= self.vocab_start) & (buckets < self.vocab_end)
+        distinct, inverse = np.unique(buckets[owned], return_inverse=True)
+        compact = np.full(buckets.shape, -1, dtype=np.int32)
+        compact[owned] = inverse
+        rows = np.ascontiguousarray(self._disk_rows[distinct])
+        if rows.shape[0] == 0:
+            rows = np.zeros((1, self.dim), dtype=np.uint16)
+        staged = (
+            torch.from_numpy(rows).view(torch.bfloat16).to(hashes.device)
+        )
+        return lookup_norm(
+            staged,
+            None,
+            torch.from_numpy(compact).to(hashes.device),
+            0,
+            staged.shape[0],
+            gamma,
+            dtype,
+            out=out,
+        )
 
     def tables(self) -> tuple[torch.Tensor, torch.Tensor | None]:
         """CUDA views of the local table rows and their FP8 row scales."""
@@ -344,14 +434,10 @@ class FlashEngram(nn.Module):
         index = layout.layer_ids.index(layer_id)
         sizes = [p for order in layout.primes[index] for p in order]
         storage = vllm_config.engram_config
-        if (
-            storage.disk_offload
-            or storage.embedding_across_dp
-            or storage.dp_shared_memory
-        ):
+        if storage.embedding_across_dp or storage.dp_shared_memory:
             raise ValueError(
                 "Flash Engram requires private DP replicas with TP-local tables; "
-                "DP sharing, cross-DP sharding and disk offload are unsupported"
+                "DP sharing and cross-DP sharding are unsupported"
             )
         dtype = None
         if loads_dummy_weights(vllm_config):
@@ -359,7 +445,7 @@ class FlashEngram(nn.Module):
                 torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
             )
         self.multi_head_embedding = FlashEmbedding(
-            sizes, layout.head_dim, dtype, storage.cpu_offload
+            sizes, layout.head_dim, dtype, storage.cpu_offload, storage.disk_offload
         )
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         local = self.multi_head_embedding
@@ -464,9 +550,21 @@ class FlashEngram(nn.Module):
             self._prefetched_tokens = -1
             return
         local = self.multi_head_embedding
-        table, scales = local.tables()
         stream = self._prefetch_stream
         hashes.record_stream(stream)
+        if local.disk_offload:
+            # The caller is an eager break, so the host read is replayed too.
+            with torch.cuda.stream(stream):
+                local.disk_lookup(
+                    hashes,
+                    self.lookup_norm_weight,
+                    dtype,
+                    out=self._prefetched_lookup[:num_tokens],
+                )
+            self._prefetch_done.record(stream)
+            self._prefetched_tokens = num_tokens
+            return
+        table, scales = local.tables()
         with torch.cuda.stream(stream):
             lookup_norm(
                 table,
@@ -493,7 +591,13 @@ class FlashEngram(nn.Module):
 
     def forward(self, hidden, hashes):
         local = self.multi_head_embedding
-        if self._prefetch_stream is None or self._prefetched_tokens != hashes.shape[0]:
+        prefetched = (
+            self._prefetch_stream is not None
+            and self._prefetched_tokens == hashes.shape[0]
+        )
+        if not prefetched and local.disk_offload:
+            x = local.disk_lookup(hashes, self.lookup_norm_weight, hidden.dtype)
+        elif not prefetched:
             table, scales = local.tables()
             x = lookup_norm(
                 table,

@@ -61,7 +61,7 @@ class HYV4FlashModelMixin(nn.Module):
             # A shared stream serializes host-table reads across Engram layers.
             self.engram_prefetch_stream = (
                 torch.cuda.Stream(device=vllm_config.device_config.device)
-                if engram_config.cpu_offload
+                if engram_config.cpu_offload or engram_config.disk_offload
                 else None
             )
             for layer_id in self.local_engram_layer_ids:

@@ -169,17 +169,23 @@ class EngramConfig:
                 "embeddings and non-empty n-gram layer ids."
             )
         if model_config.architecture in _FLASH_ENGRAM_ARCHITECTURES:
-            for option in ("dp_shared_memory", "embedding_across_dp", "disk_offload"):
+            for option in ("dp_shared_memory", "embedding_across_dp"):
                 if getattr(self, option):
                     raise ValueError(f"Flash Engram does not support {option}")
-        if self.disk_offload:
+            if self.disk_offload:
+                from vllm.platforms import current_platform
+
+                if not current_platform.is_cuda():
+                    raise ValueError("Flash Engram disk_offload requires CUDA")
+        elif self.disk_offload:
             from vllm.platforms import current_platform
 
             if field != "ple_layer_ids" or not (
                 current_platform.is_cuda() or current_platform.is_xpu()
             ):
                 raise ValueError(
-                    "disk_offload requires a Qwen4Exp model on CUDA or XPU"
+                    "disk_offload requires a Qwen4Exp or HYV4 Flash model on "
+                    "CUDA or XPU"
                 )
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(

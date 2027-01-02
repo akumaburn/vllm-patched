@@ -2390,6 +2390,22 @@ class VllmConfig:
                 )
                 self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
 
+            # HYV4 Flash with Engram tables on disk reads each step's rows on the
+            # host, which a FULL capture cannot record.
+            if (
+                self.model_config is not None
+                and self.engram_config is not None
+                and self.engram_config.disk_offload
+                and "HYV4Flash" in str(self.model_config.architecture)
+                and self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+            ):
+                logger.warning_once(
+                    "HYV4 Flash with Engram disk_offload reads table rows on the "
+                    "host each step. Overriding cudagraph_mode from %s to PIECEWISE.",
+                    self.compilation_config.cudagraph_mode.name,
+            )
+                self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
+
             # disable cudagraph when enforce eager execution
             if self.model_config is not None and self.model_config.enforce_eager:
                 logger.info_once("Cudagraph is disabled under eager mode")
